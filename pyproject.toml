@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "altium-mcp"
+version = "0.1.0"
+description = "MCP server that lets AI tools read, diff and render Altium Designer files (SchDoc, PcbDoc, PrjPcb, libraries, ...) without Altium"
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=1.2,<2",
+    "altium-visual-diff",
+    "altium-monkey",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+altium-mcp = "altium_mcp.server:main"
+
+[tool.uv.sources]
+altium-visual-diff = { git = "https://github.com/bhtdy/altium-visual-diff" }
+altium-monkey = { git = "https://github.com/bhtdy/altium-monkey-fast" }
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/altium_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
