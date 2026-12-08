@@ -2,6 +2,8 @@ import pytest
 
 from conftest import BLANK_SCH, BUNNY, call, call_error, needs_samples
 
+import shutil
+
 
 def test_tool_list_is_read_only():
     import asyncio
@@ -193,6 +195,94 @@ def test_changed_rule_value_shows_in_diff(tmp_path):
     result = call("diff_files", old_path=str(old), new_path=str(new))
     assert result["summary"] == {"rules": {"changed": 1}}
     assert any("maxlimit: 200mil -> 77mil" in d for d in result["items"][0]["details"])
+
+
+def test_scope_expressions():
+    from types import SimpleNamespace as NS
+
+    from altium_mcp.drccheck import Env, Unsupported
+
+    doc = NS(
+        differential_pairs=[NS(name="USB", net_names=("USB_P", "USB_N"))],
+        net_classes=[NS(name="Power", members=["VCC", "GND"])],
+        differential_pair_classes=[NS(name="Fast", members=["USB"])],
+    )
+    env = Env(doc)
+    obj = lambda net, kind="track": {"net": net, "kind": kind}
+    assert env.compile("All")(obj("X"))
+    scope = env.compile("InNetClass('Power') And Not InNet('GND')")
+    assert scope(obj("VCC")) and not scope(obj("GND")) and not scope(obj("X"))
+    assert env.compile("InDifferentialPairClass('Fast') Or IsVia")(obj("usb_n")) and env.compile("IsVia")(obj("A", "via"))
+    for text in ("(HoleDiameter > 0) And (PadIsPlated = 'False')", "InComponent('U1')", "InNet('A'"):
+        with pytest.raises(Unsupported):
+            env.compile(text)
+
+
+def test_drc_report_parsing_and_rule_matching():
+    from altium_mcp import drcreport
+
+    text = (
+        "Protel Design System Design Rule Check\r\nPCB File : C:\\x\\Board.PcbDoc\r\nDate     : 2026-12-03\r\nTime     : 3:50:19 PM\r\n\r\n"
+        "Processing Rule : Clearance Constraint (Gap=10mil) (All),(All)\r\n"
+        "   Violation between Track (1mil,2mil)  TopLayer and\r\n                     Pad U1-1(3mil,4mil)  TopLayer\r\n"
+        "   Violation between Track (5mil,6mil)  TopLayer and\r\n                     Via (7mil,8mil)  MultiLayer\r\nRule Violations :2\r\n\r\n"
+        "Processing Rule : Width Constraint (Min=5mil) (Max=100mil) (Preferred=15mil) (InNetClass('SE-50'))\r\nRule Violations :0\r\n\r\n"
+        "Processing Rule : Un-Routed Net Constraint ( (All) )\r\nRule Violations :0\r\n\r\n"
+        "Violations Detected : 2\r\nWaived Violations : 1\r\nPCB Health Issues : 0\r\n"
+    )
+    report = drcreport.parse(text)
+    assert report.violations == 2 and report.waived == 1 and len(report.rules) == 3
+    assert report.rules[0].items[0] == "Violation between Track (1mil,2mil)  TopLayer and Pad U1-1(3mil,4mil)  TopLayer"
+    assert drcreport.parse("not a report") is None
+
+    rule = lambda name, kind, scope, **values: {"name": name, "kind": kind, "scope": scope, "scope2": "All", "values": values}
+    current = [
+        rule("Clr", "Clearance", "All", GAP="10mil"),
+        rule("W", "Width", "InNetClass('SE-50')", MINLIMIT="5mil", MAXLIMIT="100mil"),
+        rule("Unrouted", "UnRoutedNet", "All"),
+        rule("Added later", "HoleToHoleClearance", "All", GAP="10mil"),
+    ]
+    result = drcreport.compare_with_rules(report, current)
+    assert result["consistent"] and result["rules_not_in_report"] == ["Added later (HoleToHoleClearance)"]
+    changed = [rule("Clr", "Clearance", "All", GAP="7mil")] + current[1:]
+    stale = drcreport.compare_with_rules(report, changed)
+    assert not stale["consistent"] and stale["report_entries_without_rule"] == ["Clearance Constraint (Gap=10mil) (All),(All)"]
+
+
+@needs_samples
+def test_native_checks_and_report_status(tmp_path):
+    import os
+
+    from altium_monkey import AltiumPcbDoc
+
+    source = next(BUNNY.glob("*.PCBdoc"))
+    clean = tmp_path / "Board.PcbDoc"
+    shutil.copy(source, clean)
+    result = call("check_design_rules", path=str(clean))
+    assert result["status"] == "unverified" and result["boards"][0]["drc_report"] is None
+    native = result["boards"][0]["native_checks"]
+    assert native["violations"] == 0 and sum(r["checked"] for r in native["rules"]) > 100
+
+    doc = AltiumPcbDoc.from_file(source)
+    next(r for r in doc.rules if r.rule_kind == "Width").minimum_width = "500mil"
+    bad = tmp_path / "Bad.PcbDoc"
+    doc.save(bad)
+    result = call("check_design_rules", path=str(bad), max_samples=2)
+    width = next(r for r in result["boards"][0]["native_checks"]["rules"] if r["kind"] == "Width" and r["violations"])
+    assert result["status"] == "violations" and len(width["samples"]) == 2 and "below minimum 500mil" in width["samples"][0]["detail"]
+
+    report = tmp_path / "Design Rule Check - Board.drc"
+    report.write_text("Protel Design System Design Rule Check\nPCB File : " + str(clean) + "\nDate     : 2026-12-03\nTime     : 3:50:19 PM\n\n"
+                      "Processing Rule : Un-Routed Net Constraint ( (All) )\nRule Violations :0\n\nViolations Detected : 0\n")
+    assert call("check_design_rules", path=str(clean))["status"] == "passed"
+    old = os.path.getmtime(clean) - 3600
+    os.utime(report, (old, old))
+    stale = call("check_design_rules", path=str(clean))
+    assert stale["status"] == "report_stale" and stale["boards"][0]["drc_report"]["older_than_board"]
+
+    report.write_text(report.read_text().replace("Rule Violations :0", "   Violation between Track (1mil,2mil)  TopLayer and\n                     Pad U1-1(3mil,4mil)  TopLayer\nRule Violations :1"))
+    found = call("check_design_rules", path=str(clean))
+    assert found["status"] == "violations" and found["boards"][0]["drc_report"]["violated_rules"][0]["violations"] == 1
 
 
 @needs_samples

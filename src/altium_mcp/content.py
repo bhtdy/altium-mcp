@@ -60,11 +60,24 @@ def _build_snapshot(source: Source) -> dict:
         raise AltiumMcpError(f"Could not parse {source.label}: {exc}") from exc
 
 
+_documents: dict[tuple[str, str], tuple[str, object]] = {}
+
+
+def open_document(source: Source) -> tuple[str, object]:
+    """(kind, parsed schematic/PCB) of a document; the last two are kept because a check needs the same board as the snapshot."""
+    key = _digest(source)
+    if key not in _documents:
+        if len(_documents) >= 2:
+            _documents.pop(next(iter(_documents)))
+        kind = _kind_of(source.data, source.name)
+        with tempfile.TemporaryDirectory(prefix="altium-mcp-") as tmp:
+            _documents[key] = (kind, _load(_write_temp(tmp, source.data, kind, "document"))[1])
+    return _documents[key]
+
+
 def _document_snapshot(source: Source) -> dict:
     """Schematic / PCB snapshot; a PCB's rules section is replaced by the full rule parameters (values, scope, priority)."""
-    kind = _kind_of(source.data, source.name)
-    with tempfile.TemporaryDirectory(prefix="altium-mcp-") as tmp:
-        doc = _load(_write_temp(tmp, source.data, kind, "document"))[1]
+    kind, doc = open_document(source)
     if kind == SCH:
         return snapshot_schematic(doc)
     snap = snapshot_pcb(doc)

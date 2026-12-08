@@ -19,7 +19,7 @@ INSTRUCTIONS = f"""Tools for Altium Designer files. Use them whenever you meet o
 
 Workflow: list_changed_files (what changed in a repo) -> diff_revisions / diff_files (object-level changes of one file) ->
 describe_file, list_objects, get_text (what a file contains). get_bom and bom_diff cover a project's bill of materials, get_design_rules its PCB
-design rules (clearance, width, vias, ...).
+design rules (clearance, width, vias, ...); check_design_rules says whether they have been followed (Altium DRC report + native checks; never treat status 'unverified' as a pass).
 render_svg writes a drawing of a schematic or PCB to a file. Results are paged: pass next_offset as offset to continue.
 Revisions are Git revisions (HEAD, HEAD~1, a tag, a hash) or Subversion revisions (BASE, HEAD, 120); an empty revision means the
 file as it is on disk."""
@@ -109,6 +109,23 @@ def get_design_rules(path: str, kind: str = "", query: str = "", include_disable
     """
     result = designrules.design_rules(path, revision, kind, query, include_disabled)
     return {**{k: v for k, v in result.items() if k != "shown"}, **content.page(result["shown"], limit, offset)}
+
+
+@tool
+def check_design_rules(path: str, max_samples: int = 10, native_checks: bool = True, revision: str = "") -> dict:
+    """Check whether the PCB design rules of a project (or one board) have been followed. Combines two sources:
+    1. Altium's own Design Rule Check report (.DRC, e.g. in 'Project Outputs for ...') that belongs to the board: its violation count per rule and
+       examples, and whether it is current (not more than 2 minutes older than the board, and every entry matching one of the board's enabled rules).
+    2. Native checks of the rules that can be verified exactly from the board file: Width, RoutingVias, HoleSize, MinimumAnnularRing
+       (rule priority and scopes like InNet / InNetClass / InDifferentialPairClass are honoured; anything else is reported as unchecked).
+    Clearance, short-circuit, unrouted nets and the other relational rules need Altium's engine, so they are only known from the report.
+    `status` is one of violations / passed / report_stale / unverified (see status_meaning in the result): never treat 'unverified' as a pass.
+    If the report is stale or missing, ask the user to re-run the DRC in Altium (Tools > Design Rule Check, or the Design Rule Check output job).
+
+    path: a .PrjPcb project or a .PcbDoc board. max_samples: violation examples kept per rule. native_checks: false = only read the DRC report.
+    revision: historical revision (DRC reports are then not used, only the native checks).
+    """
+    return designrules.check_rules(path, revision, max_samples, native_checks)
 
 
 @tool
