@@ -11,7 +11,7 @@ import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from . import bom, changes, content
+from . import bom, changes, childprocs, content
 from .sources import SUPPORTED, AltiumMcpError, locate, read_optional, read_source
 
 INSTRUCTIONS = f"""Tools for Altium Designer files. Use them whenever you meet one of these file types instead of trying to read the binary:
@@ -202,6 +202,7 @@ def render_svg(path: str, revision: str = "", output_path: str = "") -> dict:
 
 
 def main() -> None:
+    childprocs.install()
     mcp.run()
 
 
