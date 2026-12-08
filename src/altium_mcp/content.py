@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import hashlib
+import tempfile
 from collections import Counter
 
 from altium_visual_diff.altium import (
+    SCH,
     Change,
     NotAltiumError,
+    _kind_of,
+    _load,
+    _write_temp,
     candidate_kind,
     diff_snapshots,
     dump_snapshot,
-    snapshot_bytes,
+    snapshot_pcb,
+    snapshot_schematic,
 )
 from altium_visual_diff.libraries import HEADER, changed_parts, lib_kind, library_text, part_digests
 from altium_visual_diff.textdocs import normalized_text, snapshot_text, text_kind
 
+from . import rules
 from .sources import LIBRARY, TEXT, AltiumMcpError, Source
 
 MAX_LIMIT = 500
@@ -44,13 +51,25 @@ def _build_snapshot(source: Source) -> dict:
         if source.family == LIBRARY:
             parts = sorted(name for name in part_digests(source.data) if name)
             return {"parts": {name: {"label": name, "props": {}} for name in parts}}
-        return snapshot_bytes(source.data, source.name)
+        return _document_snapshot(source)
     except NotAltiumError as exc:
         raise AltiumMcpError(str(exc)) from exc
     except AltiumMcpError:
         raise
     except Exception as exc:
         raise AltiumMcpError(f"Could not parse {source.label}: {exc}") from exc
+
+
+def _document_snapshot(source: Source) -> dict:
+    """Schematic / PCB snapshot; a PCB's rules section is replaced by the full rule parameters (values, scope, priority)."""
+    kind = _kind_of(source.data, source.name)
+    with tempfile.TemporaryDirectory(prefix="altium-mcp-") as tmp:
+        doc = _load(_write_temp(tmp, source.data, kind, "document"))[1]
+    if kind == SCH:
+        return snapshot_schematic(doc)
+    snap = snapshot_pcb(doc)
+    snap["rules"] = rules.section(doc)
+    return snap
 
 
 def kind_name(source: Source) -> str:

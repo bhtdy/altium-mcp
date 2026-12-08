@@ -10,7 +10,7 @@ def test_tool_list_is_read_only():
 
     tools = asyncio.run(mcp.list_tools())
     names = {t.name for t in tools}
-    assert {"describe_file", "list_objects", "get_text", "get_bom", "bom_diff", "list_changed_files", "diff_files", "diff_revisions", "render_svg"} <= names
+    assert {"describe_file", "list_objects", "get_text", "get_bom", "bom_diff", "get_design_rules", "list_changed_files", "diff_files", "diff_revisions", "render_svg"} <= names
     assert all(t.annotations and t.annotations.readOnlyHint for t in tools)
 
 
@@ -152,6 +152,35 @@ def test_revision_diff_bom_and_changes(sample_repo):
     changed = call("list_changed_files", folder=str(sample_repo), summarize=True)
     assert [f["path"].replace("\\", "/").rsplit("/", 1)[-1] for f in changed["files"]] == ["bunny_brain_D.SchDoc"]
     assert changed["files"][0]["changes"]["components"]["removed"] > 0
+
+
+@needs_samples
+def test_design_rules_of_a_project_and_filters():
+    project = str(BUNNY / "bunny_brain_D.PrjPcb")
+    result = call("get_design_rules", path=project, limit=500)
+    assert len(result["boards"]) == 1 and result["total"] == result["boards"][0]["rules"] > 10
+    assert {"Width", "Clearance"} <= set(result["kinds"])
+    width = call("get_design_rules", path=project, kind="width")["items"]
+    assert width and all(r["kind"] == "Width" for r in width)
+    assert width[0]["applies_to"] == "All" and width[0]["parameters"]["maxlimit"].endswith("mil")
+    assert call("get_design_rules", path=project, query="no such text")["total"] == 0
+    board = call("get_design_rules", path=str(next(BUNNY.glob("*.PCBdoc"))), kind="Width")
+    assert board["total"] == len(width)
+    assert "Expected a .PrjPcb" in call_error("get_design_rules", path=str(BUNNY / "bunny_brain_D.SchDoc"))
+
+
+@needs_samples
+def test_changed_rule_value_shows_in_diff(tmp_path):
+    from altium_monkey import AltiumPcbDoc
+
+    old = next(BUNNY.glob("*.PCBdoc"))
+    doc = AltiumPcbDoc.from_file(old)
+    next(r for r in doc.rules if r.rule_kind == "Width").maximum_width = "77mil"
+    new = tmp_path / "edited.PcbDoc"
+    doc.save(new)
+    result = call("diff_files", old_path=str(old), new_path=str(new))
+    assert result["summary"] == {"rules": {"changed": 1}}
+    assert any("maxlimit: 200mil -> 77mil" in d for d in result["items"][0]["details"])
 
 
 @needs_samples

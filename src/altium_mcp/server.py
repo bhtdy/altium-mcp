@@ -11,14 +11,15 @@ import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from . import bom, changes, childprocs, content
+from . import bom, changes, childprocs, content, designrules
 from .sources import SUPPORTED, AltiumMcpError, locate, read_optional, read_source
 
 INSTRUCTIONS = f"""Tools for Altium Designer files. Use them whenever you meet one of these file types instead of trying to read the binary:
 {SUPPORTED}. No Altium installation is needed and nothing is modified.
 
 Workflow: list_changed_files (what changed in a repo) -> diff_revisions / diff_files (object-level changes of one file) ->
-describe_file, list_objects, get_text (what a file contains). get_bom and bom_diff cover a project's bill of materials.
+describe_file, list_objects, get_text (what a file contains). get_bom and bom_diff cover a project's bill of materials, get_design_rules its PCB
+design rules (clearance, width, vias, ...).
 render_svg writes a drawing of a schematic or PCB to a file. Results are paged: pass next_offset as offset to continue.
 Revisions are Git revisions (HEAD, HEAD~1, a tag, a hash) or Subversion revisions (BASE, HEAD, 120); an empty revision means the
 file as it is on disk."""
@@ -93,6 +94,21 @@ def get_text(path: str, offset: int = 0, limit: int = 200, revision: str = "") -
         "next_offset": end if end < len(lines) else None,
         "text": "\n".join(chunk),
     }
+
+
+@tool
+def get_design_rules(path: str, kind: str = "", query: str = "", include_disabled: bool = True, limit: int = 100, offset: int = 0, revision: str = "") -> dict:
+    """PCB design rules of an Altium project (every .PcbDoc it contains) or of one board: for each rule its kind, enabled flag, priority,
+    scope (applies_to / and_scope, Altium query expressions like InNet('GND') or InDifferentialPairClass('USB')) and parameters
+    (values with units, e.g. clearance 7mil, min/preferred/max width, via sizes). `kinds` counts the rules per kind.
+
+    path: a .PrjPcb project or a .PcbDoc board.
+    kind: only this rule kind, e.g. Clearance, Width, RoutingVias, HoleSize, DiffPairsRouting (case-insensitive).
+    query: only rules containing this text in name, kind, scope or any parameter, e.g. 'GND', '10mil'.
+    revision: Git/Subversion revision to read at; empty = on disk. Compare revisions with diff_revisions on the .PcbDoc (section 'rules').
+    """
+    result = designrules.design_rules(path, revision, kind, query, include_disabled)
+    return {**{k: v for k, v in result.items() if k != "shown"}, **content.page(result["shown"], limit, offset)}
 
 
 @tool

@@ -20,6 +20,7 @@ It is read-only and needs no Altium installation or license. The file decoding c
 | `list_projects` | `.PrjPcb` projects below a folder. |
 | `get_bom` | Bill of materials of a project, built from its schematics and `.BomDoc` part choices, optionally grouped (`R3-R5`). |
 | `bom_diff` | Bill of materials changes of a project between two revisions (swapped parts, added / removed components). |
+| `get_design_rules` | PCB design rules of a project (or one board): kind, enabled, priority, scope expression and parameters with units (clearance, width, vias, ...), filterable by `kind` and `query`. Rule value changes between revisions show up in `diff_revisions` (section `rules`). |
 | `render_svg` | Renders a schematic or PCB to an SVG file and returns its path. |
 
 Supported files: `.SchDoc`, `.PcbDoc`, `.SchDot`, `.PcbDot`, `.Sch`, `.Pcb`, `.SchLib`, `.PcbLib`, `.PrjPcb`, `.OutJob`, `.BomDoc`, `.LibPkg`,
