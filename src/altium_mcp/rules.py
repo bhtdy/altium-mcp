@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 # Bookkeeping of the rule record that says nothing about the rule itself.
 _HIDDEN = {
     "SELECTION", "LAYER", "LOCKED", "POLYGONOUTLINE", "USERROUTED", "KEEPOUT", "UNIONINDEX", "UNIQUEID",
@@ -12,11 +14,30 @@ _HEADER = {
     "SCOPE2EXPRESSION": "scope2", "NETSCOPE": "net scope", "LAYERKIND": "layer kind", "COMMENT": "comment",
 }
 MAX_VALUE = 300
+_LAYER_KEY = re.compile(r"^([a-z]+)(\d+)_(\w+)$")
 
 
 def _text(value) -> str:
     text = str(value).strip()
     return text if len(text) <= MAX_VALUE else text[:MAX_VALUE] + "..."
+
+
+def _collapse_layers(props: dict[str, str]) -> dict[str, str]:
+    """midlayer2_minwidth ... midlayer30_minwidth with one value become `midlayer*_minwidth` (a 32-layer board repeats each value ~30 times)."""
+    groups: dict[tuple[str, str], list[str]] = {}
+    for key in props:
+        match = _LAYER_KEY.match(key)
+        if match:
+            groups.setdefault((match.group(1), match.group(3)), []).append(key)
+    for (prefix, suffix), keys in groups.items():
+        values = {props[k] for k in keys}
+        if len(keys) >= 3 and len(values) == 1:
+            first = keys[0]
+            value = props[first]
+            for key in keys:
+                del props[key]
+            props[f"{prefix}*_{suffix}"] = f"{value} ({len(keys)} layers)"
+    return props
 
 
 def rule_props(rule) -> dict[str, str]:
@@ -34,7 +55,7 @@ def rule_props(rule) -> dict[str, str]:
         if key in _HIDDEN or key in _HEADER or key == "NAME" or value in (None, ""):
             continue
         props[key.lower()] = _text(value)
-    return props
+    return _collapse_layers(props)
 
 
 def section(doc) -> dict[str, dict]:

@@ -169,6 +169,18 @@ def test_design_rules_of_a_project_and_filters():
     assert "Expected a .PrjPcb" in call_error("get_design_rules", path=str(BUNNY / "bunny_brain_D.SchDoc"))
 
 
+def test_identical_per_layer_values_are_collapsed():
+    from altium_mcp.rules import _collapse_layers
+
+    props = {f"midlayer{n}_minwidth": "10mil" for n in range(2, 8)} | {"minlimit": "8mil", "midlayer2_maxwidth": "5mil", "midlayer3_maxwidth": "6mil"}
+    assert _collapse_layers(props) == {
+        "midlayer*_minwidth": "10mil (6 layers)",
+        "minlimit": "8mil",
+        "midlayer2_maxwidth": "5mil",
+        "midlayer3_maxwidth": "6mil",
+    }
+
+
 @needs_samples
 def test_changed_rule_value_shows_in_diff(tmp_path):
     from altium_monkey import AltiumPcbDoc
