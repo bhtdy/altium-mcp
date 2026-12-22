@@ -5,15 +5,19 @@ from conftest import BLANK_SCH, BUNNY, call, call_error, needs_samples
 import shutil
 
 
-def test_tool_list_is_read_only():
+def test_tool_list_and_write_tools_are_marked():
     import asyncio
 
     from altium_mcp.server import mcp
 
     tools = asyncio.run(mcp.list_tools())
     names = {t.name for t in tools}
-    assert {"describe_file", "list_objects", "get_text", "get_bom", "bom_diff", "get_design_rules", "list_changed_files", "diff_files", "diff_revisions", "render_svg"} <= names
-    assert all(t.annotations and t.annotations.readOnlyHint for t in tools)
+    assert {"describe_file", "list_objects", "get_text", "get_bom", "bom_diff", "get_design_rules", "list_changed_files", "diff_files", "diff_revisions", "render_svg",
+            "get_netlist", "check_schematic", "check_pcb", "auto_place"} <= names
+    writers = {t.name for t in tools if not t.annotations.readOnlyHint}
+    assert writers == {"create_project", "add_to_project", "create_symbol_library", "create_footprint_library", "build_schematic_sheet", "build_pcb",
+                       "set_pcb_rules", "route_pcb", "build_design"}
+    assert all(not t.annotations.destructiveHint for t in tools)
 
 
 def test_unsupported_file_is_a_clear_error(tmp_path):

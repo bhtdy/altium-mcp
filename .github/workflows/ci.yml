@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Fetch sample files
+        shell: pwsh
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/bhtdy/altium-monkey-fast "$env:RUNNER_TEMP\altium-monkey-fast"
+          git -C "$env:RUNNER_TEMP\altium-monkey-fast" sparse-checkout set examples/assets
+          "ALTIUM_SAMPLES=$env:RUNNER_TEMP\altium-monkey-fast\examples\assets" >> $env:GITHUB_ENV
+      - run: uv sync --extra dev --locked
+      - run: uv run pytest -q -rs

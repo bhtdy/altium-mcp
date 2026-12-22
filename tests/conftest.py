@@ -14,7 +14,11 @@ SAMPLES = Path(os.environ.get("ALTIUM_SAMPLES", DEFAULT_SAMPLES))
 BUNNY = SAMPLES / "projects" / "bunny_brain"
 BLANK_SCH = SAMPLES / "schdoc" / "blank.SchDoc"
 
-needs_samples = pytest.mark.skipif(not BUNNY.is_dir() or not BLANK_SCH.is_file(), reason="altium-monkey sample files not found (set ALTIUM_SAMPLES)")
+# In CI a missing sample folder must fail the run instead of silently skipping these tests.
+needs_samples = pytest.mark.skipif(
+    (not BUNNY.is_dir() or not BLANK_SCH.is_file()) and not os.environ.get("CI"),
+    reason="altium-monkey sample files not found (run scripts/setup.ps1 or set ALTIUM_SAMPLES)",
+)
 
 PROJECT_V1 = """[Design]
 Version=1.0

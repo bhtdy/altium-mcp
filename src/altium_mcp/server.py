@@ -11,7 +11,9 @@ import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from . import bom, changes, childprocs, content, designrules
+from . import bom, changes, childprocs, content, designrules, designspec, netlist, pcbbuild, pcbcheck, projectfile, schbuild
+from . import footprints as footprintsmod
+from . import symbols as symbolsmod
 from .sources import SUPPORTED, AltiumMcpError, locate, read_optional, read_source
 
 INSTRUCTIONS = f"""Tools for Altium Designer files. Use them whenever you meet one of these file types instead of trying to read the binary:
@@ -37,6 +39,26 @@ def tool(fn):
         return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
 
     return mcp.tool(annotations=READ_ONLY)(runner)
+
+
+WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+
+
+def write_tool(fn):
+    """Register ``fn`` as a tool that creates files. It never replaces an existing file unless the caller passes overwrite / the tool says so."""
+
+    @functools.wraps(fn)
+    async def runner(*args, **kwargs):
+        return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+
+    return mcp.tool(annotations=WRITE)(runner)
+
+
+def _guard(path: str, overwrite: bool) -> str:
+    target = Path(path).expanduser().resolve()
+    if target.exists() and not overwrite:
+        raise AltiumMcpError(f"{target} already exists: pass overwrite=true to replace it (or choose another path)")
+    return str(target)
 
 
 @tool
@@ -232,6 +254,113 @@ def render_svg(path: str, revision: str = "", output_path: str = "") -> dict:
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(rendered.svg, encoding="utf-8")
     return {"file": source.label, "kind": rendered.kind, "svg_path": str(target), "size_bytes": target.stat().st_size}
+
+
+@write_tool
+def create_project(folder: str, name: str, parameters: dict[str, str] | None = None, overwrite: bool = False) -> dict:
+    """Create an empty Altium project ({folder}/{name}.PrjPcb) with optional project parameters. Add documents with add_to_project."""
+    return projectfile.create_project(folder, name, parameters, None, overwrite)
+
+
+@write_tool
+def add_to_project(project: str, documents: list[str], parameters: dict[str, str] | None = None) -> dict:
+    """List documents (file names next to the .PrjPcb, e.g. 'Power.SchDoc', 'Board.PcbDoc') in a project and optionally set project parameters."""
+    return projectfile.add_documents(project, documents, parameters)
+
+
+@write_tool
+def create_symbol_library(path: str, symbols: list[dict], overwrite: bool = False) -> dict:
+    """Write a .SchLib from symbol specs. Each spec: {"name", "description", "designator": "U?", "kind", "pins": [...], "parameters": {...}, "footprint": "name"}.
+    kind: ic | connector (box symbol; pins {"number","name","type","side"}), resistor | capacitor | inductor | ferrite | diode | led | zener | ntc
+    (two pins), nfet | pfet (pins with "role": gate/drain/source). Pin type: input output io passive power open_collector open_emitter hiz;
+    side: left right top bottom. A name starting with '!' is drawn with an overbar. parameters become hidden component parameters: use
+    Manufacturer, Manufacturer Part Number, Supplier 1, Supplier Part Number 1, Datasheet, Value. footprint names a footprint of the project's PcbLib.
+    """
+    return symbolsmod.build_schlib(symbols, _guard(path, overwrite))
+
+
+@write_tool
+def create_footprint_library(path: str, footprints: list[dict], overwrite: bool = False) -> dict:
+    """Write a .PcbLib from footprint specs (dimensions in mm). Each spec: {"name", "description", "kind", ...} with kind
+    chip ({"size": "0603"|"0402"|"0805"|"1206"|"1210"} or pad_w, pad_h, pitch, body_l, body_w),
+    dual (pins, pitch, pad_w, pad_l, span, body_l, body_w), quad (pins_per_side, pitch, pad_w, pad_l, span, body, optional exposed {"w","h","number"}),
+    header (pins, rows, pitch, drill, pad), pads (explicit [{"n","x","y","w","h","shape","hole"}]). Silk, courtyard (mechanical 15) and a pin 1 mark are added.
+    """
+    return footprintsmod.build_pcblib(footprints, _guard(path, overwrite))
+
+
+@write_tool
+def build_schematic_sheet(path: str, spec: dict, libraries: dict[str, str], default_library: str = "", overwrite: bool = False) -> dict:
+    """Create a .SchDoc from a sheet spec: {"title", "components": [{"ref","symbol","value","parameters","library","at":[x,y] mils,"rotation"}],
+    "nets": {"NET": ["U1.3", "R2.1"]}, "ports": [nets shared with other sheets], "power": {"NET": "gnd|signal_gnd|bar|arrow|circle"}, "no_connect": ["U1.5"]}.
+    Pins are joined by name with wire stubs ending in net labels / power ports (ground nets are detected) / sheet ports. libraries maps a name to a .SchLib path.
+    Nets only join across sheets through listed ports or power ports. Then run check_schematic.
+    """
+    libs = {name: Path(p) for name, p in libraries.items()}
+    return schbuild.build_sheet(_guard(path, overwrite), spec, libs, default_library or None)
+
+
+@tool
+def get_netlist(project: str, query: str = "", limit: int = 100, offset: int = 0) -> dict:
+    """The compiled netlist of a project: every net with its pins (REF.PIN), the sheets it spans and its names, plus the components with
+    footprint and parameters. Computed from the schematics natively, so it is current with the files on disk. query filters nets by name or pin."""
+    nl = netlist.load(project)
+    nets = [{"net": n.name, "pins": [f"{r}.{p}" for r, p in n.pins], "sheets": n.sheets} for n in nl.nets if content.matches(query, n.name, *(f"{r}.{p}" for r, p in n.pins))]
+    nets.sort(key=lambda n: n["net"].casefold())
+    return {"components": len(nl.components), "no_connect": sorted(f"{r}.{p}" for r, p in nl.no_connect), **content.page(nets, limit, offset)}
+
+
+@tool
+def check_schematic(project: str) -> dict:
+    """ERC-style check of a project's schematics from the compiled netlist: duplicate / unannotated designators, unconnected pins, single-pin nets,
+    split nets (same name on two sheets without a port), several names on one net, output conflicts, missing footprints, footprints not in a
+    PcbLib next to the project, symbol pins without pads, missing Manufacturer Part Number. Pins under a No ERC marker are accepted."""
+    return netlist.check(netlist.load(project))
+
+
+@write_tool
+def build_pcb(project: str, pcb_path: str, placement: dict, outline_mm: list | dict, silk: list[dict] | None = None, overwrite: bool = False) -> dict:
+    """Create a .PcbDoc from a project: the board outline (outline_mm = [width, height] or {"vertices": [[x, y], ...]}), every component of the
+    schematic netlist with its footprint from the PcbLib next to the project, and every pad on its net.
+    placement: {"U1": {"at": [x_mm, y_mm], "rot": 0, "side": "top"}, ...} (origin lower left; every component needs an entry; see auto_place).
+    silk: extra top overlay marks [{"text": "...", "at": [x, y], "height": 1.5}, {"rect": [x0, y0, x1, y1]}]."""
+    return pcbbuild.build_pcb(project, _guard(pcb_path, overwrite), placement, outline_mm, silk)
+
+
+@tool
+def auto_place(project: str, regions: dict, fixed: dict | None = None) -> dict:
+    """Propose a placement by packing components into rectangles (mm) in the order listed, using each footprint's pads and outline plus a gap:
+    regions = {"power": {"rect": [x0, y0, x1, y1], "refs": ["U1", "C1", ...], "rot": 0}}; fixed = {"J1": {"at": [x, y], "rot": 90}} are kept.
+    Returns the placement for build_pcb plus components that did not fit (overflow) or were not placed. Put connected parts next to each other in refs."""
+    return pcbbuild.auto_place(project, regions, fixed)
+
+
+@write_tool
+def set_pcb_rules(pcb_path: str, clearance_mil: float | None = None, min_width_mil: float | None = None, preferred_width_mil: float | None = None,
+                  max_width_mil: float | None = None, via_diameter_mil: float | None = None, via_hole_mil: float | None = None) -> dict:
+    """Set the global clearance, track width and via size rules of a board in place (rules with their own scope are untouched)."""
+    return projectfile.set_rules(pcb_path, clearance_mil, min_width_mil, preferred_width_mil, max_width_mil, via_diameter_mil, via_hole_mil)
+
+
+@write_tool
+def route_pcb(pcb_path: str, widths: dict[str, float] | None = None, default_width: float = 10.0, nets: list[str] | None = None) -> dict:
+    """Autoroute the unrouted nets of a board in place (two layers, 45 degree tracks, vias sized by the rules). widths: {"VBAT": 20} track width in mils
+    for power nets, routed first. Nets that already have copper are left alone. Reports nets it could not route. Always follow with check_pcb."""
+    return pcbbuild.route(pcb_path, widths, default_width, nets)
+
+
+@tool
+def check_pcb(pcb_path: str, project: str = "") -> dict:
+    """Geometric check of a board: copper outside the outline, shorts, clearance, minimum track width, unrouted nets (separate pieces), and with a
+    project also components / net assignments against the schematic. Outer layers only; it is not Altium's DRC, so confirm with it."""
+    return pcbcheck.check(pcb_path, project or None)
+
+
+@write_tool
+def build_design(spec_path: str, steps: list[str] | None = None, route: bool = True) -> dict:
+    """Build a whole design from a JSON spec (see designspec.py): steps 'libraries', 'schematic', 'pcb' (default all). Writes the .SchLib, .PcbLib,
+    .SchDoc sheets, .PrjPcb and .PcbDoc next to the spec, replacing the files it generated before, and returns the schematic and board checks."""
+    return designspec.build(spec_path, steps, route)
 
 
 def main() -> None:

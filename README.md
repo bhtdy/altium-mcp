@@ -63,12 +63,18 @@ Without installing, `uvx --from git+https://github.com/bhtdy/altium-mcp altium-m
 ## Develop
 
 ```powershell
-uv sync --extra dev
-uv run pytest
+git clone https://github.com/bhtdy/altium-mcp
+cd altium-mcp
+.\scripts\setup.ps1
 ```
 
+`setup.ps1` checks for `git` and `uv` (installing uv with `winget` if missing), checks that the git dependencies are reachable, runs
+`uv sync --extra dev`, fetches the sample files next to the repo (`..\altium-monkey-fast`, only `examples/assets`) and runs the tests.
+Add `-Register` to also register the checkout in `~/.copilot/mcp-config.json`, or `-SkipTests` to skip the test run.
+VS Code picks the server up from `.vscode/mcp.json` when the folder is opened. By hand: `uv sync --extra dev` and `uv run pytest`.
+
 Most tests build throw-away Git repositories. The ones that need real schematics, boards and projects use the sample files of
-`altium-monkey-fast` (`..\altium-monkey-fast\examples\assets`, or the folder in `ALTIUM_SAMPLES`) and are skipped when those are missing.
+`altium-monkey-fast` (`..\altium-monkey-fast\examples\assets`, or the folder in `ALTIUM_SAMPLES`) and are skipped when those are missing (they fail instead when the `CI` environment variable is set).
 
 ## License
 
