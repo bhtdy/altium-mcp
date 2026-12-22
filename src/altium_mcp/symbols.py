@@ -78,7 +78,7 @@ def _box_symbol(symbol, spec: dict) -> None:
         200,
         _grid(visible(sides["left"]) * char + 100),
         _grid(visible(sides["right"]) * char + 100),
-        _grid(max(len(sides["top"]), len(sides["bottom"]), 1) * 50 + 100),
+        _grid(max(len(sides["top"]), len(sides["bottom"]), 1) * 100 + 100),  # top and bottom pins are 200 mil apart
     )
     rows = max(len(sides["left"]), len(sides["right"]), 2)
     height = (rows + 1) * 100
@@ -92,9 +92,9 @@ def _box_symbol(symbol, spec: dict) -> None:
         for i, pin in enumerate(column):
             symbol.add_pin(_pin(pin["number"], pin["name"], x, first - i * 100, side, pin.get("type", "passive")))
     for row, y, side in ((sides["top"], top, "top"), (sides["bottom"], bottom, "bottom")):
-        first = -(len(row) // 2) * 100
+        first = -((len(row) - 1) // 2) * 200
         for i, pin in enumerate(row):
-            symbol.add_pin(_pin(pin["number"], pin["name"], first + i * 100, y, side, pin.get("type", "passive")))
+            symbol.add_pin(_pin(pin["number"], pin["name"], first + i * 200, y, side, pin.get("type", "passive")))
     spec["_designator_at"] = (left, top + 100)
     spec["_comment_at"] = (left, bottom - 200)
 

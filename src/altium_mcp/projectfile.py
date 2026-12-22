@@ -31,7 +31,7 @@ def add_documents(project: str | Path, documents: list[str], parameters: dict[st
     if not project.is_file():
         raise AltiumMcpError(f"{project} does not exist")
     prj = AltiumPrjPcb(project)
-    listed = {Path(d.document_path).name.casefold() if hasattr(d, "document_path") else str(d).casefold() for d in getattr(prj, "documents", [])}
+    listed = {Path(str(d["path"] if isinstance(d, dict) else d)).name.casefold() for d in prj.documents}
     added = []
     for document in documents:
         if Path(document).name.casefold() in listed:

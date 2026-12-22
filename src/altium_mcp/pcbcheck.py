@@ -41,6 +41,11 @@ def _items(pcb):
                       "kind": "track", "label": f"track {t.width_mils:g}mil", "width": t.width_mils, "at": ((t.start_x_mils + t.end_x_mils) / 2, (t.start_y_mils + t.end_y_mils) / 2)})
     for v in pcb.vias:
         items.append({"geom": Point(v.x_mils, v.y_mils).buffer(v.diameter_mils / 2), "layers": (TOP, BOTTOM), "net": net(v.net_index), "kind": "via", "label": "via", "at": (v.x_mils, v.y_mils)})
+    for r in pcb.regions:
+        if int(r.layer) in (TOP, BOTTOM) and not r.is_keepout and not r.is_board_cutout and r.net_index is not None and 0 <= r.net_index < len(names):
+            exterior = [(p.x_mils, p.y_mils) for p in r.outline_vertices]
+            holes = [[(p.x_mils, p.y_mils) for p in ring] for ring in r.hole_vertices]
+            items.append({"geom": Polygon(exterior, holes), "layers": (int(r.layer),), "net": names[r.net_index], "kind": "fill", "label": f"{names[r.net_index]} fill", "at": exterior[0]})
     return items
 
 

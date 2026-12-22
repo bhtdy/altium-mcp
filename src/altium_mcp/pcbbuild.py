@@ -104,6 +104,120 @@ def footprint_extent_mm(fp) -> tuple[float, float, float, float]:
     return (min(xs) / MM, min(ys) / MM, max(xs) / MM, max(ys) / MM)
 
 
+def place_connected(project: str | Path, fixed: dict, area_mm: list, keepouts_mm: list | None = None, gap_mm: float = 0.7, edge_mm: float = 1.5,
+                    group_of: dict[str, list[str]] | None = None, halos: dict[str, float] | None = None) -> dict:
+    """Constructive placement: starting from the ``fixed`` components, repeatedly place the unplaced component that is most strongly tied to
+    placed ones next to the pads it connects to (nets with many pads and ground count little). Rotation 0 or 90, whichever sits closer.
+
+    fixed: {"U1": {"at": [x, y], "rot": 0}} in mm. area_mm: [x0, y0, x1, y1] the parts may use. keepouts_mm: rectangles to stay out of.
+    group_of: {"name": {"rect": [...], "refs": [...]}} confines those refs to a rectangle.
+    halos: {"U1": 2.0} extra keep-clear margin (mm) around fixed components, so fine-pitch pins keep escape routes.
+    Returns {"placement": {...}, "unplaced": [...]} (unplaced: no free spot within reach).
+    """
+    from shapely.geometry import box as shbox
+    from shapely.strtree import STRtree
+
+    project = Path(project)
+    nl = netlist_module.load(project)
+    library = _footprints(project.parent)
+    net_of = nl.net_of()
+    pins_of_net: dict[str, list[tuple[str, str]]] = {}
+    for pin, net in net_of.items():
+        pins_of_net.setdefault(net, []).append(pin)
+    extents = {ref: footprint_extent_mm(library[comp.footprint][0]) for ref, comp in nl.components.items() if comp.footprint in library}
+    pad_positions = {}  # ref -> {pin: (x, y)} relative to the component origin, mm
+    for ref, comp in nl.components.items():
+        fp = library[comp.footprint][0]
+        pad_positions[ref] = {str(p.designator): (pad_geometry(p)["x"] / MM, pad_geometry(p)["y"] / MM) for p in fp.pads}
+    areas = {ref: list(area_mm) for ref in nl.components}
+    for group in (group_of or {}).values():
+        for ref in group["refs"]:
+            areas[ref] = group["rect"]
+    ground = {n for n in pins_of_net if n.upper().startswith(("GND", "AGND", "DGND"))}
+
+    def rotate(x, y, rot):
+        return {0: (x, y), 90: (-y, x), 180: (-x, -y), 270: (y, -x)}[rot % 360]
+
+    def footprint_box(ref, at, rot):
+        x0, y0, x1, y1 = extents[ref]
+        pts = [rotate(x, y, rot) for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        return shbox(at[0] + min(xs) - gap_mm / 2, at[1] + min(ys) - gap_mm / 2, at[0] + max(xs) + gap_mm / 2, at[1] + max(ys) + gap_mm / 2)
+
+    placement: dict[str, dict] = {}
+    occupied = []
+    blocks = [shbox(*k) for k in (keepouts_mm or [])]
+    for ref, spot in fixed.items():
+        if ref not in nl.components:
+            raise PcbSpecError(f"fixed component {ref} is not in the schematic")
+        placement[ref] = {"at": list(spot["at"]), "rot": spot.get("rot", 0)}
+        occupied.append(footprint_box(ref, spot["at"], spot.get("rot", 0)).buffer((halos or {}).get(ref, 0.0), join_style=2))
+
+    def pad_xy(ref, pin):
+        spot = placement[ref]
+        dx, dy = rotate(*pad_positions[ref][pin], spot.get("rot", 0))
+        return spot["at"][0] + dx, spot["at"][1] + dy
+
+    def pulls(ref):
+        """[(weight, (x, y))] of the placed pads this component is connected to."""
+        out = []
+        for pin, _ in pad_positions[ref].items():
+            net = net_of.get((ref, pin))
+            if net is None or net in ground:
+                continue
+            others = [p for p in pins_of_net[net] if p[0] != ref and p[0] in placement]
+            if not others:
+                continue
+            weight = 1.0 / max(1, len(pins_of_net[net]) - 1) ** 0.7
+            for other in others:
+                out.append((weight, pad_xy(*other), pin))
+        return out
+
+    remaining = [r for r in nl.components if r not in placement]
+    unplaced = []
+    while remaining:
+        scored = [(sum(w for w, _, _ in pulls(r)), r) for r in remaining]
+        score, ref = max(scored, key=lambda s: (s[0], -remaining.index(s[1])))
+        if score == 0:  # nothing placed is connected to anything left: seed the next one in its area
+            ref = remaining[0]
+            x0, y0, x1, y1 = areas[ref]
+            targets = [(1.0, ((x0 + x1) / 2, (y0 + y1) / 2), None)]
+        else:
+            targets = pulls(ref)
+        total = sum(w for w, _, _ in targets) or 1.0
+        wanted = (sum(w * p[0] for w, p, _ in targets) / total, sum(w * p[1] for w, p, _ in targets) / total)
+        best = None
+        x0, y0, x1, y1 = areas[ref]
+        step = 0.4
+        for ring in range(0, 80):
+            radius = ring * step
+            count = max(1, int(2 * math.pi * radius / step))
+            for k in range(count):
+                angle = 2 * math.pi * k / count
+                at = (round((wanted[0] + radius * math.cos(angle)) / 0.05) * 0.05, round((wanted[1] + radius * math.sin(angle)) / 0.05) * 0.05)
+                for rot in (0, 90):
+                    candidate = footprint_box(ref, at, rot)
+                    minx, miny, maxx, maxy = candidate.bounds
+                    if minx < x0 + edge_mm - gap_mm / 2 or miny < y0 + edge_mm - gap_mm / 2 or maxx > x1 - edge_mm + gap_mm / 2 or maxy > y1 - edge_mm + gap_mm / 2:
+                        continue
+                    if any(candidate.intersects(o) for o in occupied) or any(candidate.intersects(b) for b in blocks):
+                        continue
+                    placement[ref] = {"at": list(at), "rot": rot}
+                    cost = radius + 0.3 * sum(w * math.hypot(pad_xy(ref, pin)[0] - p[0], pad_xy(ref, pin)[1] - p[1]) for w, p, pin in targets if pin is not None) / total
+                    del placement[ref]
+                    if best is None or cost < best[0] - 1e-9:
+                        best = (cost, at, rot, candidate)
+            if best is not None and best[0] <= radius:
+                break
+        remaining.remove(ref)
+        if best is None:
+            unplaced.append(ref)
+            continue
+        placement[ref] = {"at": [round(best[1][0], 3), round(best[1][1], 3)], "rot": best[2]}
+        occupied.append(best[3])
+    return {"placement": placement, "unplaced": unplaced}
+
+
 def auto_place(project: str | Path, regions: dict, fixed: dict | None = None, gap_mm: float = 0.8) -> dict:
     """Pack components into rectangular regions, row by row, in the order given.
 
@@ -239,25 +353,35 @@ class Board:
         own[hit & (own == 0)] = net
 
 
-def _dilate2(mask: np.ndarray, radius: int) -> np.ndarray:
-    """Square dilation of the last two axes."""
+def _dilate2(mask: np.ndarray, radius: float) -> np.ndarray:
+    """Dilation of the last two axes by a disc of ``radius`` cells (row runs are shared between rows of the disc)."""
     if radius <= 0:
         return mask
-    out = mask.copy()
-    for k in range(1, radius + 1):
-        out[..., :, k:] |= mask[..., :, :-k]
-        out[..., :, :-k] |= mask[..., :, k:]
-    mid = out.copy()
-    for k in range(1, radius + 1):
-        out[..., k:, :] |= mid[..., :-k, :]
-        out[..., :-k, :] |= mid[..., k:, :]
+    reach = int(math.floor(radius))
+    halves = {dy: int(math.floor(math.sqrt(max(radius * radius - dy * dy, 0.0)))) for dy in range(-reach, reach + 1)}
+    runs: dict[int, np.ndarray] = {}
+    for half in set(halves.values()):
+        run = mask.copy()
+        for k in range(1, half + 1):
+            run[..., :, k:] |= mask[..., :, :-k]
+            run[..., :, :-k] |= mask[..., :, k:]
+        runs[half] = run
+    out = np.zeros_like(mask)
+    for dy, half in halves.items():
+        src = runs[half]
+        if dy > 0:
+            out[..., dy:, :] |= src[..., :-dy, :]
+        elif dy < 0:
+            out[..., :dy, :] |= src[..., -dy:, :]
+        else:
+            out |= src
     return out
 
 
 _MOVES = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)]
 
 
-def _astar(free_track, free_via, starts, goals, via_cost, bend_cost=0.3, max_nodes=900000):
+def _astar(free_track, free_via, starts, goals, via_cost, bend_cost=0.3, max_nodes=4000000):
     """Cheapest path over (layer, x, y) cells with 8-way moves and layer changes (vias). Returns [(layer, cx, cy), ...] or None."""
     ny, nx = free_track.shape[1:]
     goal_set = {(l, x, y) for l, x, y in goals}
@@ -294,6 +418,7 @@ def _astar(free_track, free_via, starts, goals, via_cost, bend_cost=0.3, max_nod
             return path
         expanded += 1
         if expanded > max_nodes:
+            LAST.update(expanded=expanded, capped=True)
             return None
         for di, (dx, dy, cost) in enumerate(_MOVES):
             px, py = x + dx, y + dy
@@ -312,7 +437,28 @@ def _astar(free_track, free_via, starts, goals, via_cost, bend_cost=0.3, max_nod
             if ng < best.get(nk, 1e18) - 1e-9:
                 best[nk], parent[nk] = ng, key
                 heapq.heappush(heap, (ng + h(x, y), ng, nk))
+    LAST.update(expanded=expanded, capped=False)
     return None
+
+
+LAST: dict = {"expanded": 0, "capped": False}  # statistics of the most recent failed search
+
+def _open_area(free: np.ndarray, layer: int, cx: int, cy: int, need: int = 150) -> bool:
+    """True when at least ``need`` free cells can be reached from (cx, cy) on one layer: an isolated pocket is no escape."""
+    ny, nx = free.shape[1:]
+    if not (0 <= cx < nx and 0 <= cy < ny) or not free[layer, cy, cx]:
+        return False
+    seen = {(cx, cy)}
+    queue = [(cx, cy)]
+    while queue and len(seen) < need:
+        x, y = queue.pop()
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            px, py = x + dx, y + dy
+            if 0 <= px < nx and 0 <= py < ny and (px, py) not in seen and free[layer, py, px]:
+                seen.add((px, py))
+                queue.append((px, py))
+    return len(seen) >= need
+
 
 def _pad_shape(g: dict):
     return Point(g["x"], g["y"]).buffer(max(g["w"], g["h"]) / 2) if g["round"] else box(g["x"] - g["w"] / 2, g["y"] - g["h"] / 2, g["x"] + g["w"] / 2, g["y"] + g["h"] / 2)
@@ -329,17 +475,19 @@ def _clear_of_others(items: list[tuple], geom, layers: tuple, net: str, clearanc
     return True
 
 
-def route(pcb_path: str | Path, widths: dict[str, float] | None = None, default_width: float = 10.0, nets: list[str] | None = None, via_cost: float = 25.0, max_passes: int = 2) -> dict:
+def route(pcb_path: str | Path, widths: dict[str, float] | None = None, default_width: float = 10.0, nets: list[str] | None = None, via_cost: float = 40.0,
+          skip_nets: list[str] | None = None, priority: list[str] | None = None, fine_width: float | None = None) -> dict:
     """Route the unrouted nets of a board with a grid router (two layers, 45 degree moves, vias). Rewrites ``pcb_path``.
 
-    widths: {net name: track width in mils} for power nets; everything else uses ``default_width``.
-    nets: only these nets (default: all with two or more pads).
+    widths: {net name: track width in mils} for power nets; everything else uses ``default_width``, and nets that touch a fine-pitch pad
+    (pad centres closer than 35 mil) use ``fine_width`` (default: the minimum width rule) so they can fan out between neighbouring pins.
+    nets: only these nets (default: all with two or more pads). skip_nets: nets left alone (e.g. ["GND"] when it is poured).
+    priority: nets to route before all others (the usual fix for a net that fails: route it earlier).
     """
     pcb_path = Path(pcb_path)
     pcb = AltiumPcbDoc.from_file(pcb_path)
     rules = _rule_values(pcb)
-    clearance = rules["clearance"] + 0.5
-    widths = widths or {}
+    clearance = rules["clearance"] + 1.0
     names = _net_names(pcb)
     verts = pcb.board.outline.vertices
     xs, ys = [v.x_mils for v in verts], [v.y_mils for v in verts]
@@ -347,6 +495,7 @@ def route(pcb_path: str | Path, widths: dict[str, float] | None = None, default_
     ids = {n: i + 1 for i, n in enumerate(names)}
     next_id = len(names) + 1
     pads_by_net: dict[str, list[dict]] = {}
+    comps_by_index = {i: c.designator for i, c in enumerate(pcb.components)}
     for pad in pcb.pads:
         g = pad_geometry(pad)
         index = pad.net_index
@@ -356,6 +505,7 @@ def route(pcb_path: str | Path, widths: dict[str, float] | None = None, default_
         else:
             nid, name = ids[names[index]], names[index]
         g["id"], g["net"] = nid, name
+        g["label"] = f"{comps_by_index.get(pad.component_index, '?')}.{pad.designator}"
         for layer in g["layers"]:
             li = 0 if layer == TOP else 1
             if g["round"]:
@@ -391,14 +541,33 @@ def route(pcb_path: str | Path, widths: dict[str, float] | None = None, default_
     inside[:edge_margin, :] = False; inside[-edge_margin:, :] = False; inside[:, :edge_margin] = False; inside[:, -edge_margin:] = False
     via_r = rules["via_dia"] / 2
 
-    todo = [n for n in (nets or sorted(pads_by_net, key=lambda n: (-len(pads_by_net[n]) if n in widths else len(pads_by_net[n]), n))) if len(pads_by_net.get(n, [])) >= 2 and n not in existing]
+    def span(net: str) -> float:  # half-perimeter of the net's pads: short nets first
+        xs_ = [p["x"] for p in pads_by_net[net]]
+        ys_ = [p["y"] for p in pads_by_net[net]]
+        return (max(xs_) - min(xs_)) + (max(ys_) - min(ys_))
+
+    # pads of fine-pitch parts (neighbouring pad centres closer than 35 mil) can only fan out in parallel lanes at the minimum width
+    by_component: dict[int, list[dict]] = {}
+    for pad in pcb.pads:
+        by_component.setdefault(pad.component_index, []).append(pad)
+    fine_pads: set[str] = set()
+    for pads_of in by_component.values():
+        geoms = [(pad_geometry(p), p) for p in pads_of]
+        for g1, p1 in geoms:
+            if any(p2 is not p1 and math.hypot(g1["x"] - g2["x"], g1["y"] - g2["y"]) < 35.0 for g2, p2 in geoms) and p1.net_index is not None and 0 <= p1.net_index < len(names):
+                fine_pads.add(names[p1.net_index])
+    fine_width = rules["min_width"] if fine_width is None else fine_width
+
+    skip = set(skip_nets or [])
+    todo = [n for n in (nets or sorted(pads_by_net)) if len(pads_by_net.get(n, [])) >= 2 and n not in existing and n not in skip]
     result = {"routed": [], "failed": [], "tracks": 0, "vias": 0}
-    for name in sorted(todo, key=lambda n: (0 if n in widths else 1, len(pads_by_net[n]), n)):
+    first = {n: i for i, n in enumerate(priority or [])}
+    for name in sorted(todo, key=lambda n: (first.get(n, len(first)), 0 if n in widths else 1, span(n), n)):
         nid = ids[name]
-        width = widths.get(name, default_width)
+        width = widths.get(name, fine_width if name in fine_pads else default_width)
         other = (board.own != 0) & ((board.own != nid) | board.multi)
-        r_track = int(math.ceil((clearance + width / 2) / GRID))
-        r_via = int(math.ceil((clearance + via_r) / GRID))
+        r_track = (clearance + width / 2) / GRID + 0.3
+        r_via = (clearance + via_r) / GRID + 0.3
         free_track = ~_dilate2(other, r_track) & inside[None]
         via_blocked = _dilate2(other[0] | other[1], r_via)
         free_via = ~via_blocked & inside
@@ -408,7 +577,7 @@ def route(pcb_path: str | Path, widths: dict[str, float] | None = None, default_
             pad["tx"], pad["ty"] = pad["x"], pad["y"]
             li = 0 if pad["layers"][0] == TOP else 1
             cx, cy = board.cell(pad["x"], pad["y"])
-            if len(pad["layers"]) > 1 or free_track[li, cy, cx]:
+            if len(pad["layers"]) > 1 or (free_track[li, cy, cx] and _open_area(free_track, li, cx, cy)):
                 continue
             stub_w = max(rules["min_width"], min(width, 0.9 * min(pad["w"], pad["h"])))
             along = [(1, 0), (-1, 0), (0, 1), (0, -1)] if pad["w"] >= pad["h"] else [(0, 1), (0, -1), (1, 0), (-1, 0)]
@@ -417,7 +586,7 @@ def route(pcb_path: str | Path, widths: dict[str, float] | None = None, default_
                 for dx, dy in along:
                     ex, ey = pad["x"] + dx * length, pad["y"] + dy * length
                     ecx, ecy = board.cell(ex, ey)
-                    if not (0 <= ecx < board.nx and 0 <= ecy < board.ny) or not free_track[li, ecy, ecx]:
+                    if not (0 <= ecx < board.nx and 0 <= ecy < board.ny) or not _open_area(free_track, li, ecx, ecy):
                         continue
                     stub = LineString([(pad["x"], pad["y"]), (ex, ey)]).buffer(stub_w / 2)
                     if _clear_of_others(items, stub, layer_of(li), name, clearance):
@@ -448,6 +617,10 @@ def route(pcb_path: str | Path, widths: dict[str, float] | None = None, default_
             path = _astar(free_track, free_via, starts, goals, via_cost)
             if path is None:
                 ok = False
+                stuck = [p["label"] for p in pads if p["tx"] == p["x"] and p["ty"] == p["y"] and len(p["layers"]) == 1
+                         and not free_track[0 if p["layers"][0] == TOP else 1, board.cell(p["x"], p["y"])[1], board.cell(p["x"], p["y"])[0]]]
+                result.setdefault("failed_detail", {})[name] = (f"no escape from pad(s) {', '.join(stuck)}" if stuck else f"no path to {pad['label']}") + (
+                    f" (search gave up after {LAST['expanded']} nodes)" if LAST["capped"] else f" (enclosed: {LAST['expanded']} cells reachable)")
                 break
             seg_start = path[0]
             for i in range(1, len(path)):

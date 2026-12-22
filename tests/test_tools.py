@@ -16,7 +16,7 @@ def test_tool_list_and_write_tools_are_marked():
             "get_netlist", "check_schematic", "check_pcb", "auto_place"} <= names
     writers = {t.name for t in tools if not t.annotations.readOnlyHint}
     assert writers == {"create_project", "add_to_project", "create_symbol_library", "create_footprint_library", "build_schematic_sheet", "build_pcb",
-                       "set_pcb_rules", "route_pcb", "build_design"}
+                       "set_pcb_rules", "route_pcb", "stitch_ground_vias", "pour_copper", "build_design"}
     assert all(not t.annotations.destructiveHint for t in tools)
 
 

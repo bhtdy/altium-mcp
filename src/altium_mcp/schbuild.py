@@ -36,8 +36,9 @@ from altium_monkey import (
 
 FONT = SchFontSpec(name="Arial", size=10)
 BLUE = ColorValue.from_hex("#000080")
+BLACK = ColorValue.from_hex("#000000")
+PORT_FILL = ColorValue.from_hex("#FFFFC0")
 STUB = 300
-SHEET_W, SHEET_H = 16000, 11000  # usable area of an A3 sheet
 POWER_STYLES = {"gnd": PowerObjectStyle.GND_POWER, "signal_gnd": PowerObjectStyle.GND_SIGNAL, "bar": PowerObjectStyle.BAR,
                 "arrow": PowerObjectStyle.ARROW, "circle": PowerObjectStyle.CIRCLE}
 _GROUND = re.compile(r"^(A|D|P)?GND\d*$", re.IGNORECASE)
@@ -92,20 +93,28 @@ def _set_parameter(component, name: str, text: str) -> None:
     component.add_parameter(name, text)
 
 
-def _layout(components: list[dict], libs: dict[str, Path], default_library: str | None, cache: dict) -> dict[str, tuple[int, int]]:
-    """Position of every component that has no explicit ``at``: left to right, top to bottom, with room for stubs and labels."""
-    positions, x, y, row_h = {}, 700, SHEET_H - 1500, 0
+SHEETS = [(SheetStyle.A3, 16000, 11000), (SheetStyle.A2, 22800, 15800), (SheetStyle.A1, 32400, 22600)]  # style, usable width, usable height (mils)
+
+
+def _layout(components: list[dict], libs: dict[str, Path], default_library: str | None, cache: dict, label_len: dict[str, int],
+            width_limit: int, height_limit: int) -> dict[str, tuple[int, int]] | None:
+    """Position of every component that has no explicit ``at``: left to right, top to bottom, with room for stubs and the longest net label.
+    Returns None when the parts do not fit the given sheet area."""
+    positions, x, y, row_h = {}, 700, height_limit - 1500, 0
     for comp in components:
         if comp.get("at"):
             positions[comp["ref"]] = tuple(comp["at"])
             continue
         library = libs[comp.get("library") or default_library]
         width, height, side = _symbol_extent(library, comp["symbol"], cache)
-        pad_x = 2 * (STUB + 1100) if side else 2 * STUB + 1500
-        pad_y = 2 * STUB + 500
+        label_w = label_len.get(comp["ref"], 4) * 100 + 200
+        pad_x = 2 * (STUB + label_w) if side else 2 * label_w + 200
+        pad_y = 2 * STUB + 700
         cell_w, cell_h = width + pad_x, height + pad_y
-        if x + cell_w > SHEET_W and x > 700:
+        if x + cell_w > width_limit and x > 700:
             x, y, row_h = 700, y - row_h, 0
+        if y - cell_h < 300:
+            return None
         positions[comp["ref"]] = (round((x + cell_w / 2) / 100) * 100, round((y - cell_h / 2) / 100) * 100)
         x += cell_w
         row_h = max(row_h, cell_h)
@@ -122,11 +131,22 @@ def build_sheet(path: str | Path, spec: dict, libs: dict[str, Path], default_lib
     if default_library is None and len(libs) == 1:
         default_library = next(iter(libs))
     doc = AltiumSchDoc()
-    doc.sheet.sheet_style = SheetStyle.A3
-    if spec.get("title"):
-        doc.add_object(make_sch_text_string(location_mils=SchPointMils.from_mils(600, SHEET_H + 300), text=spec["title"], font=SchFontSpec(name="Arial", size=14, bold=True)))
     cache: dict = {}
-    positions = _layout(components, libs, default_library, cache)
+    label_len: dict[str, int] = {}
+    for net, pins in (spec.get("nets") or {}).items():
+        for reference in pins:
+            ref = split_pin(reference)[0]
+            label_len[ref] = max(label_len.get(ref, 0), len(net))
+    positions = None
+    for style, usable_w, usable_h in SHEETS:
+        positions = _layout(components, libs, default_library, cache, label_len, usable_w, usable_h)
+        if positions is not None:
+            break
+    if positions is None:
+        raise SheetSpecError(f"{len(components)} components do not fit even an A1 sheet: split the sheet")
+    doc.sheet.sheet_style = style
+    if spec.get("title"):
+        doc.add_object(make_sch_text_string(location_mils=SchPointMils.from_mils(600, usable_h + 300), text=spec["title"], font=SchFontSpec(name="Arial", size=14, bold=True)))
     placed: dict[str, object] = {}
     for comp in components:
         library = libs.get(comp.get("library") or default_library)
@@ -175,7 +195,8 @@ def build_sheet(path: str | Path, spec: dict, libs: dict[str, Path], default_lib
             elif net in ported:  # a label does not join a same-named port, so every pin of a shared net gets its own port
                 width = max(500, len(net) * 100 + 200)
                 left = end[0] if orientation != 2 else end[0] - width
-                doc.add_object(make_sch_port(location_mils=SchPointMils.from_mils(left, end[1]), name=net, width_mils=width, io_type=PortIOType.BIDIRECTIONAL))
+                doc.add_object(make_sch_port(location_mils=SchPointMils.from_mils(left, end[1]), name=net, width_mils=width, io_type=PortIOType.BIDIRECTIONAL,
+                                             border_color=BLUE, fill_color=PORT_FILL, text_color=BLACK))
                 counts["ports"] += 1
             else:
                 left = orientation == 2

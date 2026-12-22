@@ -1,13 +1,14 @@
 # altium-mcp
 
-An [MCP](https://modelcontextprotocol.io) server that lets AI tools read, diff and render Altium Designer files, so an assistant that
+An [MCP](https://modelcontextprotocol.io) server that lets AI tools read, diff, render **and author** Altium Designer files, so an assistant that
 meets a `.SchDoc`, `.PcbDoc`, `.PrjPcb`, `.SchLib`, ... can use a tool instead of staring at a binary file or being pointed at helper projects.
 
-It is read-only and needs no Altium installation or license. The file decoding comes from
+It needs no Altium installation or license. The file decoding comes from
 [altium-monkey-fast](https://github.com/bhtdy/altium-monkey-fast) and the diff, BOM and Git / Subversion logic from
-[altium-visual-diff](https://github.com/bhtdy/altium-visual-diff); this package is a thin MCP layer over them.
+[altium-visual-diff](https://github.com/bhtdy/altium-visual-diff). The reading tools never modify anything; the authoring tools (marked below) only
+write files and never replace one unless told to.
 
-## Tools
+## Tools: reading and checking
 
 | Tool | What it does |
 |---|---|
@@ -23,6 +24,32 @@ It is read-only and needs no Altium installation or license. The file decoding c
 | `get_design_rules` | PCB design rules of a project (or one board): kind, enabled, priority, scope expression and parameters with units (clearance, width, vias, ...), filterable by `kind` and `query`. Rule value changes between revisions show up in `diff_revisions` (section `rules`). |
 | `check_design_rules` | Have the rules been followed? Reads the board's Altium DRC report (`.DRC`, e.g. in *Project Outputs for ...*): violations per rule with examples, and whether the report is current (not more than 2 minutes older than the board, every entry matching one of the board's rules). Also checks Width, RoutingVias, HoleSize and MinimumAnnularRing directly against the board geometry, honouring rule priority and `InNet` / `InNetClass` / `InDifferentialPair(Class)` scopes. `status` is `violations`, `passed`, `report_stale` or `unverified`. |
 | `render_svg` | Renders a schematic or PCB to an SVG file and returns its path. |
+| `get_netlist` | The compiled netlist of a project (nets with their `REF.PIN`s, sheets, components with footprint and parameters), computed natively from the schematics. |
+| `check_schematic` | ERC-style checks on that netlist: duplicate / unannotated designators, unconnected pins, single-pin nets, split nets (same name on two sheets without a port), several names on one net, output conflicts, missing footprints, symbol pins without pads, missing manufacturer part numbers. Pins under a No ERC marker are accepted. |
+| `check_pcb` | Geometric check of a board: copper outside the outline, shorts, clearance, minimum width, unrouted nets (separate copper pieces), and against the schematic: missing / extra components, wrong net on a pad. Outer layers only. |
+| `auto_place` / `place_connected` | Propose a placement: pack components into regions, or place each part next to the pads it is connected to (starting from fixed parts, with halos around fine-pitch ICs). |
+
+## Tools: authoring
+
+| Tool | What it writes |
+|---|---|
+| `create_symbol_library` | A `.SchLib` from specs: IC / connector boxes (pins by side, active-low overbars) and resistor, capacitor, inductor, ferrite, diode, LED, zener, NTC, N / P MOSFET symbols, with hidden sourcing parameters and a footprint link. |
+| `create_footprint_library` | A `.PcbLib` from specs in mm: chip (0402..1210 presets), dual (SOIC / SOT-563), quad with exposed pad (QFP / QFN), headers, explicit pads, plus silk, courtyard and a pin 1 mark. |
+| `build_schematic_sheet` | A `.SchDoc` from a sheet spec: symbols placed from the SchLib (sheet size chosen to fit), pins joined by net name with wire stubs ending in net labels, power ports (grounds detected) or sheet ports, No ERC marks. |
+| `create_project`, `add_to_project` | The `.PrjPcb` and its document list and parameters. |
+| `build_pcb` | A `.PcbDoc` from the netlist: outline, every component with its footprint, every pad on its net, silk marks. |
+| `set_pcb_rules` | Global clearance, width and via rules of a board. |
+| `route_pcb` | Grid autorouter for two layers (45 degree tracks, vias, per-net widths, escape stubs for fine-pitch pads, failure reasons). |
+| `stitch_ground_vias`, `pour_copper` | Ground stitching vias and a clearance-aware copper fill on one layer. |
+| `build_design` | All of the above from one JSON spec (parts catalog with manufacturer part numbers and supplier links, symbols, footprints, sheets, board); see `designspec.py`. The NanoScaleShield project is a worked example. |
+
+Typical flow: libraries -> sheets -> `check_schematic` -> placement -> `build_pcb` -> `set_pcb_rules` -> `route_pcb` -> ground pour -> `check_pcb`, then
+open the result in Altium and run its ERC / DRC. **The checks here are native approximations, not Altium's engine.**
+
+Current limits of the authoring side: the router leaves a few nets unrouted on dense fine-pitch parts (it reports which and why: it does not do
+rip-up-and-reroute or controlled fan-out yet); copper pours are static regions computed from the board at that moment; schematics are netlist-style
+(labels and ports, no hand-drawn wiring); only two copper layers; generated footprints are nominal land patterns and must be checked against the
+manufacturer's drawing before fabrication.
 
 Supported files: `.SchDoc`, `.PcbDoc`, `.SchDot`, `.PcbDot`, `.Sch`, `.Pcb`, `.SchLib`, `.PcbLib`, `.PrjPcb`, `.OutJob`, `.BomDoc`, `.LibPkg`,
 `.DsnWrk`, `.PrjScr`, `.PrjPcbStructure` and the other Altium project text files.

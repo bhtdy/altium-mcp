@@ -11,7 +11,7 @@ import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from . import bom, changes, childprocs, content, designrules, designspec, netlist, pcbbuild, pcbcheck, projectfile, schbuild
+from . import bom, changes, childprocs, content, designrules, designspec, netlist, pcbbuild, pcbcheck, pcbpour, projectfile, schbuild
 from . import footprints as footprintsmod
 from . import symbols as symbolsmod
 from .sources import SUPPORTED, AltiumMcpError, locate, read_optional, read_source
@@ -24,7 +24,14 @@ describe_file, list_objects, get_text (what a file contains). get_bom and bom_di
 design rules (clearance, width, vias, ...); check_design_rules says whether they have been followed (Altium DRC report + native checks; never treat status 'unverified' as a pass).
 render_svg writes a drawing of a schematic or PCB to a file. Results are paged: pass next_offset as offset to continue.
 Revisions are Git revisions (HEAD, HEAD~1, a tag, a hash) or Subversion revisions (BASE, HEAD, 120); an empty revision means the
-file as it is on disk."""
+file as it is on disk.
+
+Authoring (these create files; they refuse to replace an existing file unless overwrite is true, except build_design which owns its outputs):
+create_symbol_library / create_footprint_library (libraries from specs) -> build_schematic_sheet (place symbols, connect pins by net name) ->
+get_netlist + check_schematic (compiled netlist and ERC-style checks) -> place_connected / auto_place -> build_pcb -> set_pcb_rules -> route_pcb ->
+stitch_ground_vias + pour_copper -> check_pcb. build_design runs all of it from one JSON spec. Always run the checks after each step and report
+what they say, including nets left unrouted: do not claim a board is finished when check_pcb lists errors. These checks are native approximations:
+Altium's own ERC/DRC is the final word."""
 
 mcp = FastMCP("altium", instructions=INSTRUCTIONS)
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -328,6 +335,16 @@ def build_pcb(project: str, pcb_path: str, placement: dict, outline_mm: list | d
 
 
 @tool
+def place_connected(project: str, fixed: dict, area_mm: list, keepouts_mm: list | None = None, gap_mm: float = 0.7, groups: dict | None = None, halos: dict[str, float] | None = None) -> dict:
+    """Propose a placement from connectivity: starting from the fixed components ({"U1": {"at": [x, y], "rot": 0}}, mm), repeatedly place the part most
+    strongly tied to placed ones next to the pads it connects to (ground and nets with many pads count little), trying rotation 0 and 90.
+    area_mm = [x0, y0, x1, y1] usable board area; keepouts_mm = rectangles to avoid (e.g. under a module); groups = {"name": {"rect": [...], "refs": [...]}}
+    confines those parts to a rectangle; halos = {"U1": 2.0} keeps that many mm clear around a fixed fine-pitch part so its pins can escape.
+    Returns {"placement": {...}, "unplaced": [...]} for build_pcb. Put ICs, connectors and anything with a fixed position in `fixed`; the rest follows."""
+    return pcbbuild.place_connected(project, fixed, area_mm, keepouts_mm, gap_mm, 1.5, groups, halos)
+
+
+@tool
 def auto_place(project: str, regions: dict, fixed: dict | None = None) -> dict:
     """Propose a placement by packing components into rectangles (mm) in the order listed, using each footprint's pads and outline plus a gap:
     regions = {"power": {"rect": [x0, y0, x1, y1], "refs": ["U1", "C1", ...], "rot": 0}}; fixed = {"J1": {"at": [x, y], "rot": 90}} are kept.
@@ -343,10 +360,25 @@ def set_pcb_rules(pcb_path: str, clearance_mil: float | None = None, min_width_m
 
 
 @write_tool
-def route_pcb(pcb_path: str, widths: dict[str, float] | None = None, default_width: float = 10.0, nets: list[str] | None = None) -> dict:
+def route_pcb(pcb_path: str, widths: dict[str, float] | None = None, default_width: float = 10.0, nets: list[str] | None = None, skip_nets: list[str] | None = None) -> dict:
     """Autoroute the unrouted nets of a board in place (two layers, 45 degree tracks, vias sized by the rules). widths: {"VBAT": 20} track width in mils
-    for power nets, routed first. Nets that already have copper are left alone. Reports nets it could not route. Always follow with check_pcb."""
-    return pcbbuild.route(pcb_path, widths, default_width, nets)
+    for power nets, routed first. Nets that already have copper are left alone; skip_nets (e.g. ["GND"] when it will be poured) are not routed.
+    Reports nets it could not route with the reason (failed_detail). Always follow with check_pcb."""
+    return pcbbuild.route(pcb_path, widths, default_width, nets, skip_nets=skip_nets)
+
+
+@write_tool
+def stitch_ground_vias(pcb_path: str, net: str = "GND") -> dict:
+    """Put a via next to every top-side SMD pad of a net (joined by a short track), so a copper fill on the bottom reaches it. Run before route_pcb
+    (with skip_nets=[net]) and then pour_copper."""
+    return pcbpour.stitch(pcb_path, net)
+
+
+@write_tool
+def pour_copper(pcb_path: str, net: str = "GND", layer: str = "bottom") -> dict:
+    """Fill a layer with copper of a net wherever the clearance rule allows (a solid region computed from the copper on the board now, islands that
+    touch nothing of the net are dropped). Run after routing; it is not refreshed when the routing changes, so rebuild the board before pouring again."""
+    return pcbpour.pour(pcb_path, net, layer)
 
 
 @tool
